@@ -1,0 +1,15 @@
+diff --git a/crates/apxinf-cuda/src/kernels/gemm/plan.rs b/crates/apxinf-cuda/src/kernels/gemm/plan.rs
+index 827033a..7cd7db6 100644
+--- a/crates/apxinf-cuda/src/kernels/gemm/plan.rs
++++ b/crates/apxinf-cuda/src/kernels/gemm/plan.rs
+@@ -91,6 +91,10 @@ impl GemmPlanCache {
+                 Ok(tuned) => resolved = Some(tuned),
+                 Err(error) => {
+                     eprintln!("[apxinf] GEMM autotune failed for {key:?}: {error}; using fallback");
++                    // A failed autotune candidate can leave a STICKY device error
++                    // (e.g. gfx1100 rejects some m=1 hipBLASLt algos with
++                    // invalid-argument); clear it so the fallback GEMM is not poisoned.
++                    unsafe { let _ = crate::ffi::cudaGetLastError(); }
+                     resolved = session.lookup_gemm(key);
+                 }
+             }

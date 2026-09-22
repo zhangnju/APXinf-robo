@@ -1,0 +1,19 @@
+diff --git a/python/apxinf/apxinf/_tactics.py b/python/apxinf/apxinf/_tactics.py
+index acf87d8..aaae877 100644
+--- a/python/apxinf/apxinf/_tactics.py
++++ b/python/apxinf/apxinf/_tactics.py
+@@ -29,8 +29,12 @@ def cuda_sm(device: str) -> int | None:
+ 
+     try:
+         cudart = ctypes.CDLL("libcudart.so")
+-    except OSError as error:
+-        raise RuntimeError(f"cannot query {device}: failed to load CUDA runtime: {error}") from error
++    except OSError:
++        # ROCm / no CUDA runtime: NVIDIA tactic databases do NOT apply to AMD GPUs.
++        # Return None so the engine autotunes fresh rather than loading incompatible
++        # NVIDIA tactics (e.g. gfx1100 reports compute 11.0 and would mis-map to
++        # thor-sm110, whose cuBLASLt algo configs crash hipBLASLt with invalid-argument).
++        return None
+ 
+     # cudaDevAttrComputeCapabilityMajor/Minor from cuda_runtime_api.h.
+     def attribute(code: int) -> int:

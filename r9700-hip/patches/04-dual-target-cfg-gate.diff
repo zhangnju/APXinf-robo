@@ -1,0 +1,376 @@
+diff --git a/crates/apxinf-cuda/build.rs b/crates/apxinf-cuda/build.rs
+index 70a2c82..f032698 100644
+--- a/crates/apxinf-cuda/build.rs
++++ b/crates/apxinf-cuda/build.rs
+@@ -107,6 +107,45 @@ fn is_cutlass_sm89_family(arch: &str) -> bool {
+ }
+ 
+ fn main() {
++    // Dual-target: APXINF_TARGET_HIP selects the HIP/gfx1201 backend (links the
++    // prebuilt kernel .so + hipBLAS), otherwise the default CUDA/nvcc build runs.
++    println!("cargo:rustc-check-cfg=cfg(apxinf_hip)");
++    if std::env::var_os("APXINF_TARGET_HIP").is_some() {
++        println!("cargo:rustc-cfg=apxinf_hip");
++        hip_build();
++    } else {
++        cuda_build();
++    }
++}
++
++fn hip_build() {
++    for c in [
++        "nvtx_v2", "nvtx_v3",
++        "apxinf_cutlass_fmha", "apxinf_cutlass_gemm", "apxinf_cutlass_bf16_sm89",
++        "apxinf_cutlass_int8_sm80", "apxinf_fa2_sm80", "apxinf_fa2_f16_sm100",
++        "apxinf_fa2_direct_e4m3_sm100",
++    ] {
++        println!("cargo:rustc-check-cfg=cfg({c})");
++    }
++    let rocm = std::env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".to_string());
++    let kernel_dir = std::env::var("APXINF_HIP_KERNEL_DIR")
++        .unwrap_or_else(|_| "/home/apxinf_hip_build".to_string());
++    println!("cargo:rustc-env=APXINF_KERNEL_BUILD_ID=hip-gfx1201-v1");
++    println!("cargo:rustc-link-search=native={kernel_dir}");
++    println!("cargo:rustc-link-lib=dylib=apxinf_hip_kernels");
++    println!("cargo:rustc-link-arg=-Wl,-rpath,{kernel_dir}");
++    println!("cargo:rustc-link-search=native={rocm}/lib");
++    println!("cargo:rustc-link-arg=-Wl,-rpath,{rocm}/lib");
++    println!("cargo:rustc-link-lib=amdhip64");
++    println!("cargo:rustc-link-lib=hipblas");
++    println!("cargo:rustc-link-lib=hipblaslt");
++    println!("cargo:rustc-link-lib=stdc++");
++    println!("cargo:rustc-cfg=feature=\"cuda\"");
++    println!("cargo:rerun-if-changed=build.rs");
++    println!("cargo:rerun-if-env-changed=APXINF_HIP_KERNEL_DIR");
++}
++
++fn cuda_build() {
+     println!("cargo:rustc-check-cfg=cfg(nvtx_v2)");
+     println!("cargo:rustc-check-cfg=cfg(nvtx_v3)");
+     println!("cargo:rustc-check-cfg=cfg(apxinf_cutlass_fmha)");
+diff --git a/crates/apxinf-cuda/src/cublas.rs b/crates/apxinf-cuda/src/cublas.rs
+index f1470cb..b106b9a 100644
+--- a/crates/apxinf-cuda/src/cublas.rs
++++ b/crates/apxinf-cuda/src/cublas.rs
+@@ -46,11 +46,16 @@ impl CublasHandle {
+ 
+     /// Return the linked cuBLAS library version encoded as `CUBLAS_VERSION`.
+     pub fn version(&self) -> Result<i32, String> {
+-        let mut version = 0;
+-        unsafe {
+-            ffi::check_cublas(ffi::cublasGetVersion_v2(self.handle, &mut version))?;
++        #[cfg(apxinf_hip)]
++        { let _ = self.handle; Ok(100000) } // hipBLAS has no GetVersion: dummy nonzero
++        #[cfg(not(apxinf_hip))]
++        {
++            let mut version = 0;
++            unsafe {
++                ffi::check_cublas(ffi::cublasGetVersion_v2(self.handle, &mut version))?;
++            }
++            Ok(version)
+         }
+-        Ok(version)
+     }
+ 
+     /// Perform GEMM: C = alpha * A @ B + beta * C
+@@ -124,7 +129,7 @@ impl CublasHandle {
+                         cuda_type,
+                         n_i,
+                         ffi::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+-                        -1, // CUBLAS_GEMM_DEFAULT
++                        ffi::GEMM_DEFAULT_ALGO,
+                     ))
+                 }
+             }
+@@ -183,7 +188,7 @@ impl CublasHandle {
+                     stride_c,
+                     batch_count,
+                     ffi::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+-                    -1, // CUBLAS_GEMM_DEFAULT
++                    ffi::GEMM_DEFAULT_ALGO,
+                 ))
+             },
+             DType::F16 | DType::BF16 => {
+@@ -218,7 +223,7 @@ impl CublasHandle {
+                         stride_c,
+                         batch_count,
+                         ffi::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+-                        -1,
++                        ffi::GEMM_DEFAULT_ALGO,
+                     ))
+                 }
+             }
+@@ -293,7 +298,7 @@ impl CublasHandle {
+                     ffi::cudaDataType_t::CUDA_R_32F,
+                     ldc, // ldc_cm = ldc
+                     ffi::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+-                    -1,
++                    ffi::GEMM_DEFAULT_ALGO,
+                 ))
+             },
+             DType::F16 | DType::BF16 => {
+@@ -324,7 +329,7 @@ impl CublasHandle {
+                         cuda_type,
+                         ldc,
+                         ffi::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+-                        -1,
++                        ffi::GEMM_DEFAULT_ALGO,
+                     ))
+                 }
+             }
+@@ -380,7 +385,7 @@ impl CublasHandle {
+                 ffi::cudaDataType_t::CUDA_R_32I,
+                 n as i32,
+                 ffi::cublasComputeType_t::CUBLAS_COMPUTE_32I,
+-                99, // CUBLAS_GEMM_DEFAULT_TENSOR_OP
++                ffi::GEMM_INT8_ALGO,
+             ))
+         }
+     }
+diff --git a/crates/apxinf-cuda/src/ffi/cublas.rs b/crates/apxinf-cuda/src/ffi/cublas.rs
+index 6b1ccc6..4312459 100644
+--- a/crates/apxinf-cuda/src/ffi/cublas.rs
++++ b/crates/apxinf-cuda/src/ffi/cublas.rs
+@@ -11,12 +11,21 @@ pub type cublasStatus_t = i32;
+ 
+ pub const CUBLAS_STATUS_SUCCESS: cublasStatus_t = 0;
+ 
++// GEMM default-algo selector differs: cuBLAS uses -1 (CUBLAS_GEMM_DEFAULT) /
++// 99 (tensor-op), hipBLAS uses 160 (HIPBLAS_GEMM_DEFAULT) for both.
++#[cfg(not(apxinf_hip))] pub const GEMM_DEFAULT_ALGO: i32 = -1;
++#[cfg(apxinf_hip)] pub const GEMM_DEFAULT_ALGO: i32 = 160;
++#[cfg(not(apxinf_hip))] pub const GEMM_INT8_ALGO: i32 = 99;
++#[cfg(apxinf_hip)] pub const GEMM_INT8_ALGO: i32 = 160;
++
+ #[repr(i32)]
+ #[derive(Debug, Clone, Copy)]
+-pub enum cublasOperation_t {
+-    CUBLAS_OP_N = 0,
+-    CUBLAS_OP_T = 1,
+-}
++#[cfg(not(apxinf_hip))]
++pub enum cublasOperation_t { CUBLAS_OP_N = 0, CUBLAS_OP_T = 1 }
++#[repr(i32)]
++#[derive(Debug, Clone, Copy)]
++#[cfg(apxinf_hip)]
++pub enum cublasOperation_t { CUBLAS_OP_N = 111, CUBLAS_OP_T = 112 }
+ 
+ /// CUDA data type for cublasGemmEx.
+ #[repr(i32)]
+@@ -32,18 +41,25 @@ pub enum cudaDataType_t {
+ /// Compute type for cublasGemmEx.
+ #[repr(i32)]
+ #[derive(Debug, Clone, Copy)]
+-pub enum cublasComputeType_t {
+-    CUBLAS_COMPUTE_32F = 68,
+-    CUBLAS_COMPUTE_32I = 72,
+-}
++#[cfg(not(apxinf_hip))]
++pub enum cublasComputeType_t { CUBLAS_COMPUTE_32F = 68, CUBLAS_COMPUTE_32I = 72 }
++#[repr(i32)]
++#[derive(Debug, Clone, Copy)]
++#[cfg(apxinf_hip)]
++pub enum cublasComputeType_t { CUBLAS_COMPUTE_32F = 2, CUBLAS_COMPUTE_32I = 9 }
+ 
+ extern "C" {
++    #[cfg_attr(apxinf_hip, link_name = "hipblasCreate")]
+     pub fn cublasCreate_v2(handle: *mut cublasHandle_t) -> cublasStatus_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipblasDestroy")]
+     pub fn cublasDestroy_v2(handle: cublasHandle_t) -> cublasStatus_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipblasSetStream")]
+     pub fn cublasSetStream_v2(handle: cublasHandle_t, stream: cudaStream_t) -> cublasStatus_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipblasGetVersion")]
+     pub fn cublasGetVersion_v2(handle: cublasHandle_t, version: *mut i32) -> cublasStatus_t;
+ 
+     /// Single-precision GEMM: C = alpha * op(A) * op(B) + beta * C
++    #[cfg_attr(apxinf_hip, link_name = "hipblasSgemm")]
+     pub fn cublasSgemm_v2(
+         handle: cublasHandle_t,
+         transa: cublasOperation_t,
+@@ -62,6 +78,7 @@ extern "C" {
+     ) -> cublasStatus_t;
+ 
+     /// Mixed-precision GEMM (used for bf16).
++    #[cfg_attr(apxinf_hip, link_name = "hipblasGemmEx")]
+     pub fn cublasGemmEx(
+         handle: cublasHandle_t,
+         transa: cublasOperation_t,
+@@ -85,6 +102,7 @@ extern "C" {
+     ) -> cublasStatus_t;
+ 
+     /// Strided batched GEMM: batch_count independent GEMMs with fixed strides.
++    #[cfg_attr(apxinf_hip, link_name = "hipblasGemmStridedBatchedEx")]
+     pub fn cublasGemmStridedBatchedEx(
+         handle: cublasHandle_t,
+         transa: cublasOperation_t,
+diff --git a/crates/apxinf-cuda/src/ffi/cuda.rs b/crates/apxinf-cuda/src/ffi/cuda.rs
+index 6b427d3..c65aa79 100644
+--- a/crates/apxinf-cuda/src/ffi/cuda.rs
++++ b/crates/apxinf-cuda/src/ffi/cuda.rs
+@@ -30,10 +30,14 @@ pub enum cudaStreamCaptureMode {
+ }
+ 
+ // Stable values from CUDA's `cudaDeviceAttr` ABI.
+-pub const CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT: i32 = 16;
+-pub const CUDA_DEV_ATTR_L2_CACHE_SIZE: i32 = 38;
+-pub const CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
+-pub const CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR: i32 = 76;
++#[cfg(not(apxinf_hip))] pub const CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT: i32 = 16;
++#[cfg(apxinf_hip)] pub const CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT: i32 = 63;
++#[cfg(not(apxinf_hip))] pub const CUDA_DEV_ATTR_L2_CACHE_SIZE: i32 = 38;
++#[cfg(apxinf_hip)] pub const CUDA_DEV_ATTR_L2_CACHE_SIZE: i32 = 19;
++#[cfg(not(apxinf_hip))] pub const CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
++#[cfg(apxinf_hip)] pub const CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR: i32 = 23;
++#[cfg(not(apxinf_hip))] pub const CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR: i32 = 76;
++#[cfg(apxinf_hip)] pub const CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR: i32 = 61;
+ 
+ // Flags for `cudaHostAlloc`. (Outside the extern block — these are values,
+ // not symbols.)
+@@ -43,21 +47,27 @@ pub const cudaHostAllocMapped: u32 = 2;
+ pub const cudaHostAllocWriteCombined: u32 = 4;
+ 
+ extern "C" {
++    #[cfg_attr(apxinf_hip, link_name = "hipMalloc")]
+     pub fn cudaMalloc(devPtr: *mut *mut c_void, size: usize) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipFree")]
+     pub fn cudaFree(devPtr: *mut c_void) -> cudaError_t;
+ 
+     /// Allocate page-locked (pinned) host memory. With `cudaHostAllocMapped`
+     /// the buffer is also directly accessible from the GPU via
+     /// `cudaHostGetDevicePointer` — on unified-memory GPUs (Tegra/Thor) this
+     /// is zero-copy: a CPU store is visible to kernels with no `cudaMemcpy`.
++    #[cfg_attr(apxinf_hip, link_name = "hipHostMalloc")]
+     pub fn cudaHostAlloc(ptr: *mut *mut c_void, size: usize, flags: u32) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipHostFree")]
+     pub fn cudaFreeHost(ptr: *mut c_void) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipHostGetDevicePointer")]
+     pub fn cudaHostGetDevicePointer(
+         devPtr: *mut *mut c_void,
+         hostPtr: *const c_void,
+         flags: u32,
+     ) -> cudaError_t;
+ 
++    #[cfg_attr(apxinf_hip, link_name = "hipMemcpy")]
+     pub fn cudaMemcpy(
+         dst: *mut c_void,
+         src: *const c_void,
+@@ -65,6 +75,7 @@ extern "C" {
+         kind: cudaMemcpyKind,
+     ) -> cudaError_t;
+ 
++    #[cfg_attr(apxinf_hip, link_name = "hipMemcpyAsync")]
+     pub fn cudaMemcpyAsync(
+         dst: *mut c_void,
+         src: *const c_void,
+@@ -73,6 +84,7 @@ extern "C" {
+         stream: cudaStream_t,
+     ) -> cudaError_t;
+ 
++    #[cfg_attr(apxinf_hip, link_name = "hipMemcpy2DAsync")]
+     pub fn cudaMemcpy2DAsync(
+         dst: *mut c_void,
+         dpitch: usize,
+@@ -84,7 +96,9 @@ extern "C" {
+         stream: cudaStream_t,
+     ) -> cudaError_t;
+ 
++    #[cfg_attr(apxinf_hip, link_name = "hipMemset")]
+     pub fn cudaMemset(devPtr: *mut c_void, value: i32, count: usize) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipMemsetAsync")]
+     pub fn cudaMemsetAsync(
+         devPtr: *mut c_void,
+         value: i32,
+@@ -92,37 +106,56 @@ extern "C" {
+         stream: cudaStream_t,
+     ) -> cudaError_t;
+ 
++    #[cfg_attr(apxinf_hip, link_name = "hipStreamCreate")]
+     pub fn cudaStreamCreate(stream: *mut cudaStream_t) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipStreamDestroy")]
+     pub fn cudaStreamDestroy(stream: cudaStream_t) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipStreamSynchronize")]
+     pub fn cudaStreamSynchronize(stream: cudaStream_t) -> cudaError_t;
+ 
++    #[cfg_attr(apxinf_hip, link_name = "hipEventCreate")]
+     pub fn cudaEventCreate(event: *mut cudaEvent_t) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipEventDestroy")]
+     pub fn cudaEventDestroy(event: cudaEvent_t) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipEventRecord")]
+     pub fn cudaEventRecord(event: cudaEvent_t, stream: cudaStream_t) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipEventSynchronize")]
+     pub fn cudaEventSynchronize(event: cudaEvent_t) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipEventElapsedTime")]
+     pub fn cudaEventElapsedTime(
+         milliseconds: *mut f32,
+         start: cudaEvent_t,
+         end: cudaEvent_t,
+     ) -> cudaError_t;
+ 
++    #[cfg_attr(apxinf_hip, link_name = "hipDeviceSynchronize")]
+     pub fn cudaDeviceSynchronize() -> cudaError_t;
+ 
+     /// Explicit collection boundaries consumed by tools such as Nsight
+     /// Systems when launched with `--capture-range=cudaProfilerApi`.
++    #[cfg_attr(apxinf_hip, link_name = "hipProfilerStart")]
+     pub fn cudaProfilerStart() -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipProfilerStop")]
+     pub fn cudaProfilerStop() -> cudaError_t;
+ 
++    #[cfg_attr(apxinf_hip, link_name = "hipStreamBeginCapture")]
+     pub fn cudaStreamBeginCapture(stream: cudaStream_t, mode: cudaStreamCaptureMode)
+         -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipStreamEndCapture")]
+     pub fn cudaStreamEndCapture(stream: cudaStream_t, pGraph: *mut *mut c_void) -> cudaError_t;
+ 
++    #[cfg_attr(apxinf_hip, link_name = "hipGetLastError")]
+     pub fn cudaGetLastError() -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipGetErrorString")]
+     pub fn cudaGetErrorString(error: cudaError_t) -> *const std::ffi::c_char;
+ 
++    #[cfg_attr(apxinf_hip, link_name = "hipSetDevice")]
+     pub fn cudaSetDevice(device: i32) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipGetDeviceCount")]
+     pub fn cudaGetDeviceCount(count: *mut i32) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipDeviceGetAttribute")]
+     pub fn cudaDeviceGetAttribute(value: *mut i32, attribute: i32, device: i32) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipRuntimeGetVersion")]
+     pub fn cudaRuntimeGetVersion(runtimeVersion: *mut i32) -> cudaError_t;
+ }
+ 
+@@ -145,6 +178,7 @@ pub type cudaGraph_t = *mut c_void;
+ pub type cudaGraphExec_t = *mut c_void;
+ 
+ extern "C" {
++    #[cfg_attr(apxinf_hip, link_name = "hipGraphInstantiate")]
+     pub fn cudaGraphInstantiate(
+         pGraphExec: *mut cudaGraphExec_t,
+         graph: cudaGraph_t,
+@@ -153,7 +187,10 @@ extern "C" {
+         bufferSize: usize,
+     ) -> cudaError_t;
+ 
++    #[cfg_attr(apxinf_hip, link_name = "hipGraphLaunch")]
+     pub fn cudaGraphLaunch(graphExec: cudaGraphExec_t, stream: cudaStream_t) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipGraphExecDestroy")]
+     pub fn cudaGraphExecDestroy(graphExec: cudaGraphExec_t) -> cudaError_t;
++    #[cfg_attr(apxinf_hip, link_name = "hipGraphDestroy")]
+     pub fn cudaGraphDestroy(graph: cudaGraph_t) -> cudaError_t;
+ }
+diff --git a/crates/apxinf-cuda/src/ffi/driver.rs b/crates/apxinf-cuda/src/ffi/driver.rs
+index 43fc6fb..10e5b39 100644
+--- a/crates/apxinf-cuda/src/ffi/driver.rs
++++ b/crates/apxinf-cuda/src/ffi/driver.rs
+@@ -8,9 +8,13 @@ pub const CUDA_DRIVER_SUCCESS: CUresult = 0;
+ // ── CUDA Driver API (device identity only) ─────────────────────────
+ 
+ extern "C" {
++    #[cfg_attr(apxinf_hip, link_name = "hipInit")]
+     pub fn cuInit(flags: u32) -> CUresult;
++    #[cfg_attr(apxinf_hip, link_name = "hipDeviceGet")]
+     pub fn cuDeviceGet(device: *mut CUdevice, ordinal: i32) -> CUresult;
++    #[cfg_attr(apxinf_hip, link_name = "hipDeviceGetName")]
+     pub fn cuDeviceGetName(name: *mut std::ffi::c_char, len: i32, device: CUdevice) -> CUresult;
++    #[cfg_attr(apxinf_hip, link_name = "hipDrvGetErrorString")]
+     pub fn cuGetErrorString(error: CUresult, message: *mut *const std::ffi::c_char) -> CUresult;
+ }
+ 
