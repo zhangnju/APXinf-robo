@@ -1,0 +1,8 @@
+[package]
+name = "apxinf-hip-ffi"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "hipffi_test"
+path = "src/main.rs"
